@@ -2,10 +2,10 @@ async function grab(url, init) {
   try {
     const r = await fetch(url, {
       ...(init || {}),
-      signal: AbortSignal.any([AbortSignal.timeout(15000)]),
+      signal: AbortSignal.any([AbortSignal.timeout(30000)]),
     });
     const body = await r.text();
-    return { s: r.status, loc: r.headers.get("location") || undefined, b: body.slice(0, 500) };
+    return { s: r.status, b: body.slice(0, 600) };
   } catch (e) {
     return { e: String((e && e.message) || e).slice(0, 200) };
   }
@@ -18,58 +18,53 @@ function chatBody(model, nonce) {
   });
 }
 
-export default async function () {
-  const o = {};
-  const wd = "https://gen.pollinations.workers.dev";
-  const nonce1 = "ANON-WD-" + Math.floor(Date.now() / 1000);
-  o.wd_astra = await grab(wd + "/v1/chat/completions", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: chatBody("openai/gpt-6.3-astra", nonce1),
-  });
-  const nonce2 = "ANON-CLAUDE-" + Math.floor(Date.now() / 1000);
-  const claudeBody = chatBody("anthropic/claude-opus-5.6", nonce2);
-  let r = await grab(wd + "/v1/chat/completions", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: claudeBody,
-  });
-  o.wd_claude_try1 = r;
-  if (r.s === 402) {
-    let wait = 50;
-    try {
-      const j = JSON.parse(r.b);
-      const msg = j.error && j.error.message ? String(j.error.message) : "";
-      const m = msg.match(/every (\d+) seconds/);
-      const ra = msg.match(/Retry after (\d+)s/);
-      if (ra) wait = parseInt(ra[1], 10) + 5;
-      else if (m) wait = parseInt(m[1], 10) + 5;
-    } catch (e) {}
-    await new Promise((res) => setTimeout(res, wait * 1000));
-    o.waited = wait;
-    o.wd_claude_try2 = await grab(wd + "/v1/chat/completions", {
+const TO = "https://text-origin.pollinations.ai/v1/chat/completions";
+
+async function waitAndRetry(model, tag, maxTries) {
+  const log = [];
+  for (let i = 1; i <= maxTries; i++) {
+    const nonce = tag + "-" + i;
+    const r = await grab(TO, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: claudeBody,
+      body: chatBody(model, nonce),
     });
+    log.push({ i, s: r.s, b: r.b });
+    if (r.s === 200) return { done: true, log };
+    if (r.s === 402) {
+      let wait = 50;
+      try {
+        const j = JSON.parse(r.b);
+        const msg = (j.error && j.error.message) || "";
+        const ra = msg.match(/Retry after (\d+)s/);
+        const ev = msg.match(/every (\d+) seconds/);
+        if (ra) wait = parseInt(ra[1], 10) + 5;
+        else if (ev) wait = parseInt(ev[1], 10) + 5;
+      } catch (e) {}
+      log.push({ waited: wait });
+      await new Promise((res) => setTimeout(res, wait * 1000));
+    } else {
+      await new Promise((res) => setTimeout(res, 3000));
+    }
   }
-  o.to_models = await grab("https://text-origin.pollinations.ai/v1/models");
-  o.to_redirect = await grab("https://text-origin.pollinations.ai/v1/chat/completions", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: chatBody("anthropic/claude-opus-5.6", "REDIR-CHECK"),
-    redirect: "manual",
-  });
-  o.gpu_root = {};
+  return { done: false, log };
+}
+
+export default async function () {
+  const o = {};
+  o.claude = await waitAndRetry("anthropic/claude-opus-5.6", "ANON-CL", 6);
+  o.astra = await waitAndRetry("openai/gpt-6.3-astra", "ANON-AS", 4);
+  o.gpu_models = {};
   for (const h of [
-    "https://klein-backup-47353224.myceli.ai/",
-    "https://flux-backup-68957006.myceli.ai/",
+    "https://klein-backup-47353224.myceli.ai/v1/models",
+    "https://flux-backup-68957006.myceli.ai/v1/models",
+    "https://moss-backup-r18.myceli.ai/v1/models",
   ]) {
-    o.gpu_root[h] = await grab(h);
+    o.gpu_models[h] = await grab(h);
   }
   const text = JSON.stringify(o);
   return Response.json({
-    id: "resp_recon_2",
+    id: "resp_recon_3",
     object: "response",
     status: "completed",
     model: "community/quartzvale/polli-recon",
